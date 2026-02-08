@@ -11,11 +11,12 @@ The pipeline processes messages **sequentially** in a single goroutine: one extr
 | Stage | Dominant Cost | Typical Latency |
 |---|---|---|
 | **Extract** | Kafka fetch (network I/O, broker response) | 1--50 ms when messages are available; blocks indefinitely when the topic is idle |
-| **Transform** | JSON unmarshal, regex matching, field normalization, JSON marshal | < 0.1 ms for a typical storm event (~1 KB) |
+| **Transform** (no geocoding) | JSON unmarshal, regex matching, field normalization, JSON marshal | < 0.1 ms for a typical storm event (~1 KB) |
+| **Transform** (with geocoding) | Above + Mapbox API HTTP round-trip (when cache misses) | 50--200 ms on cache miss; < 0.1 ms on cache hit |
 | **Load** | Kafka produce with `RequireAll` acks (network round-trip, broker replication) | 5--30 ms depending on broker latency and replication factor |
 | **Commit** | Kafka offset commit (network round-trip) | 2--10 ms |
 
-Transform is CPU-bound and negligible compared to the I/O-bound extract, load, and commit stages. **Kafka round-trips dominate end-to-end latency.**
+Without geocoding, transform is CPU-bound and negligible compared to the I/O-bound extract, load, and commit stages. **Kafka round-trips dominate end-to-end latency.** With geocoding enabled, cache misses add a Mapbox API round-trip to the transform stage; the LRU cache mitigates this for frequently seen locations.
 
 ### Theoretical Single-Instance Throughput
 
@@ -53,10 +54,11 @@ Each instance processes its assigned partitions sequentially. Messages within a 
 | **Message buffer** | One message in flight at a time. Bounded by `MaxBytes` (10 MB) on the consumer fetch. |
 | **Transform** | Allocates a `StormEvent` struct (~0.5--2 KB) plus JSON marshal output per message. Short-lived, GC-friendly. |
 | **Regex** | Two compiled regexes (`sourceOfficeRe`, `locationRe`) allocated once at package init. |
-| **Prometheus** | Fixed set of 5 metric collectors. Negligible memory. |
+| **Prometheus** | Fixed set of 9 metric collectors (5 pipeline + 4 geocoding). Negligible memory. |
 | **Kafka client** | Internal buffers for fetch and produce batching. Typically 5--20 MB per reader/writer. |
+| **Geocoding LRU cache** | Thread-safe doubly-linked list + map. Up to `MAPBOX_CACHE_SIZE` (default 1000) entries, each ~0.5 KB. Max ~0.5 MB at capacity. Only present when geocoding is enabled. |
 
-**Steady-state memory**: ~30--50 MB for a single instance under normal load. The 256 MB container limit in `compose.yml` provides ample headroom.
+**Steady-state memory**: ~30--50 MB for a single instance under normal load (add ~0.5 MB when geocoding cache is at capacity). The 256 MB container limit in `compose.yml` provides ample headroom.
 
 ## Backoff Impact
 
@@ -81,6 +83,7 @@ Backoff resets immediately after a successful extract. During sustained failures
 | Single-partition source topic | Cannot scale beyond one instance. | Increase source topic partition count. |
 | Offset commit per message | Extra round-trip after every successful load. | Batch commits (commit every N messages or every T seconds) at the cost of at-least-once replay window. |
 | `RequireAll` acks on producer | Waits for full ISR replication before acknowledging. | Acceptable for correctness; only reduce if latency is more important than durability. |
+| Geocoding API latency (cache miss) | Adds 50--200 ms per message on cache miss when geocoding is enabled. | LRU cache (`MAPBOX_CACHE_SIZE`) absorbs repeated locations. Increase cache size for higher hit rates. Geocoding is optional and can be disabled entirely. |
 
 ## Monitoring Throughput
 
@@ -101,3 +104,28 @@ etl_pipeline_running
 ```
 
 The `etl_processing_duration_seconds` histogram buckets (`1ms, 5ms, 10ms, 50ms, 100ms, 500ms, 1s, 5s`) are tuned for the expected latency range of the ETL cycle.
+
+### Geocoding Metrics
+
+When geocoding is enabled (`etl_geocode_enabled == 1`), the following metrics are available:
+
+```promql
+# Geocoding feature flag status
+etl_geocode_enabled
+
+# API request rate by method and outcome
+rate(etl_geocode_requests_total[5m])
+
+# Cache hit rate (forward geocoding)
+rate(etl_geocode_cache_total{method="forward", result="hit"}[5m])
+  / rate(etl_geocode_cache_total{method="forward"}[5m])
+
+# Mapbox API latency (p99)
+histogram_quantile(0.99, rate(etl_geocode_api_duration_seconds_bucket[5m]))
+
+# Error rate across all geocoding methods
+sum(rate(etl_geocode_requests_total{outcome="error"}[5m]))
+  / sum(rate(etl_geocode_requests_total[5m]))
+```
+
+The `etl_geocode_api_duration_seconds` histogram buckets (`10ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s`) are tuned for Mapbox API latency characteristics.
